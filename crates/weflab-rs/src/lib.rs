@@ -72,24 +72,28 @@ impl Weflab {
     pub async fn connect_with(page_key: &str, options: Options) -> Result<Self> {
         let valid = !page_key.is_empty()
             && page_key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+
         if !valid {
             return Err(Error::InvalidArgument("invalid page key".into()));
         }
+
         let html = reqwest::Client::builder()
             .user_agent(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0",
             )
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
             .build()?
             .get(format!("https://weflab.com/page/{page_key}"))
             .send()
             .await?
-            .error_for_status()?
             .text()
             .await?;
+
         let streamer = parse_login_data(&html)?;
         let protocol = WeflabProtocol { idx: streamer.idx.clone() };
+
         let connection = socket::connect(protocol, options).await?;
+
         Ok(Self { connection, streamer })
     }
 
@@ -115,19 +119,52 @@ fn text(value: &Value) -> String {
 }
 
 fn number(value: &Value) -> Option<i64> {
-    value.as_i64().or_else(|| value.as_str()?.parse().ok())
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|n| i64::try_from(n).ok()))
+        .or_else(|| value.as_f64().map(|n| n as i64))
+        .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
 }
 
 fn parse_login_data(html: &str) -> Result<StreamerData> {
     let missing = || Error::NotFound("loginData not found (check the page key)".into());
-    let after = html.split_once("loginData").ok_or_else(missing)?.1;
-    let object = after.trim_start().strip_prefix('=').ok_or_else(missing)?.trim_start();
-    let data: Value =
-        serde_json::Deserializer::from_str(object).into_iter().next().ok_or_else(missing)??;
+
+    let mut remaining = html;
+
+    let data = loop {
+        let Some((_, after)) = remaining.split_once("loginData") else {
+            return Err(missing());
+        };
+
+        remaining = after;
+
+        let assignment = after.trim_start();
+
+        let Some(object) = assignment.strip_prefix('=') else {
+            continue;
+        };
+
+        let object = object.trim_start();
+
+        let parsed = serde_json::Deserializer::from_str(object).into_iter::<Value>().next();
+
+        let Some(Ok(data)) = parsed else {
+            continue;
+        };
+
+        if !data.is_object() {
+            continue;
+        }
+
+        break data;
+    };
+
     let idx = text(&data["idx"]);
-    if idx.is_empty() || !idx.chars().all(|c| c.is_ascii_alphanumeric()) {
+
+    if idx.is_empty() {
         return Err(missing());
     }
+
     Ok(StreamerData {
         login_type: text(&data["login_type"]),
         idx,
@@ -145,12 +182,24 @@ struct WeflabProtocol {
 
 fn parse_donation(json: &str) -> Result<Option<Donation>> {
     let packet: Value = serde_json::from_str(json)?;
+
     if packet[0] != "msg" {
         return Ok(None);
     }
+
     let body = &packet[1];
+
+    // join 등의 연결 제어 메시지는 후원으로 처리하지 않음.
+    if body["type"] == "join" {
+        return Ok(None);
+    }
+
     let data = &body["data"];
-    let Some(amount) = number(&data["value"]) else { return Ok(None) };
+
+    let Some(amount) = number(&data["value"]) else {
+        return Ok(None);
+    };
+
     Ok(Some(Donation {
         user: User { nickname: text(&data["uname"]), uid: text(&data["uid"]) },
         content: text(&data["msg"]),
@@ -174,6 +223,7 @@ impl Protocol for WeflabProtocol {
 
     async fn url(&mut self) -> Result<String> {
         let idx = &self.idx;
+
         Ok(format!(
             "wss://ssmain.weflab.com/socket.io/?idx={idx}&type=page&page=chat&EIO=4&transport=websocket"
         ))
@@ -185,16 +235,18 @@ impl Protocol for WeflabProtocol {
         } else if message.starts_with('0') {
             actions.send.push("40".into());
         } else if message.starts_with("40") {
-            let join = json!(["msg", {
-                "type": "join", "page": "page", "idx": self.idx, "pageid": "chat", "preset": "0"
-            }]);
+            let join = json!(["msg", {"type": "join","page": "page","idx": self.idx,"pageid": "alert","preset": "0"}]);
+
             actions.send.push(format!("42{join}"));
             actions.ready = true;
         } else if let Some(payload) = message.strip_prefix("42") {
-            actions.emit.extend(parse_donation(payload)?);
+            if let Some(donation) = parse_donation(payload)? {
+                actions.emit.push(donation);
+            }
         } else if message.starts_with("41") || message.starts_with("44") {
             actions.close = Some("disconnected by server".into());
         }
+
         Ok(())
     }
 
@@ -209,34 +261,116 @@ mod tests {
 
     #[test]
     fn reads_login_data_with_nested_objects() {
-        let html = r#"<script>var loginData = {"idx":12,"user":{"name":"n","email":"e"},"userid":"u",
-            "login_type":"g","mobile":false,"ios":false}; init();</script>"#;
+        let html = r#"
+            <script>
+                var loginData = {
+                    "idx": 12,
+                    "user": {
+                        "name": "n",
+                        "email": "e"
+                    },
+                    "userid": "u",
+                    "login_type": "g",
+                    "mobile": false,
+                    "ios": false
+                };
+                init();
+            </script>
+        "#;
+
         let data = parse_login_data(html).unwrap();
+
         assert_eq!((data.idx.as_str(), data.name.as_str()), ("12", "n"));
         assert!(!format!("{data:?}").contains("12"));
     }
 
     #[test]
+    fn finds_login_data_after_another_reference() {
+        let html = r#"
+            <script>
+                console.log(loginData);
+                var loginData = {
+                    "idx": "123",
+                    "user": {
+                        "name": "tester",
+                        "email": "test@example.com"
+                    }
+                };
+            </script>
+        "#;
+
+        let data = parse_login_data(html).unwrap();
+
+        assert_eq!(data.idx, "123");
+        assert_eq!(data.name, "tester");
+    }
+
+    #[test]
     fn ignores_non_donation_messages() {
         let packet = r#"["msg",{"type":"join","data":{"value":1000}}]"#;
-        assert!(!parse_donation(packet).unwrap().is_none());
+
+        assert!(parse_donation(packet).unwrap().is_none());
+    }
+
+    #[test]
+    fn parses_decimal_donation_amount() {
+        let packet = r#"["msg",{
+            "type":"donation",
+            "data":{
+                "uname":"tester",
+                "uid":"123",
+                "msg":"hello",
+                "value":1000.5,
+                "time":1,
+                "platform":"soop",
+                "type":"donation"
+            }
+        }]"#;
+
+        let donation = parse_donation(packet).unwrap().unwrap();
+
+        assert_eq!(donation.amount, 1000);
     }
 
     #[test]
     fn handshake_then_donation() {
-        let mut p = WeflabProtocol { idx: "12".into() };
-        let mut a = Actions::default();
-        p.on_text(r#"0{"sid":"x"}"#, &mut a).unwrap();
-        p.on_text(r#"40{"sid":"y"}"#, &mut a).unwrap();
-        assert!(a.ready && a.send[0] == "40" && a.send[1].starts_with("42[\"msg\""));
-        p.on_text(
-            r#"42["msg",{"type":"test_donation","page":"page","idx":12,"pageid":"chat","preset":"0",
-            "data":{"uname":"n","uid":"u","msg":"hi","value":"1000","time":1,"platform":"soop","type":"b"}}]"#,
-            &mut a,
-        )
-        .unwrap();
-        assert_eq!((a.emit[0].amount, a.emit[0].is_test), (1000, true));
-        p.on_text(r#"42["pong",{"platform":"x"}]"#, &mut a).unwrap();
-        assert_eq!(a.emit.len(), 1);
+        let mut protocol = WeflabProtocol { idx: "12".into() };
+        let mut actions = Actions::default();
+
+        protocol.on_text(r#"0{"sid":"x"}"#, &mut actions).unwrap();
+
+        protocol.on_text(r#"40{"sid":"y"}"#, &mut actions).unwrap();
+
+        assert!(actions.ready);
+        assert_eq!(actions.send[0], "40");
+        assert!(actions.send[1].starts_with("42[\"msg\""));
+
+        protocol
+            .on_text(
+                r#"42["msg",{
+                    "type":"test_donation",
+                    "page":"page",
+                    "idx":12,
+                    "pageid":"chat",
+                    "preset":"0",
+                    "data":{
+                        "uname":"n",
+                        "uid":"u",
+                        "msg":"hi",
+                        "value":"1000",
+                        "time":1,
+                        "platform":"soop",
+                        "type":"b"
+                    }
+                }]"#,
+                &mut actions,
+            )
+            .unwrap();
+
+        assert_eq!((actions.emit[0].amount, actions.emit[0].is_test), (1000, true));
+
+        protocol.on_text(r#"42["pong",{"platform":"x"}]"#, &mut actions).unwrap();
+
+        assert_eq!(actions.emit.len(), 1);
     }
 }
