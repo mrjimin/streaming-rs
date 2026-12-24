@@ -3,21 +3,21 @@ resolver = "3"
 members = ["crates/*", "examples", "tools/doctests"]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.88"
 authors = ["mrjimin"]
 repository = "https://github.com/mrjimin/streaming-rs"
 
 [workspace.dependencies]
-streaming-core-rs = { path = "crates/streaming-core-rs", version = "0.1.1" }
-cime-rs = { path = "crates/cime-rs", version = "0.1.1" }
-chzzk-rs = { path = "crates/chzzk-rs", version = "0.1.1" }
-soop-rs = { path = "crates/soop-rs", version = "0.1.1" }
-toonation-rs = { path = "crates/toonation-rs", version = "0.1.1" }
-weflab-rs = { path = "crates/weflab-rs", version = "0.1.1" }
-youtube-live-rs = { path = "crates/youtube-live-rs", version = "0.1.1" }
-twitch-live-rs = { path = "crates/twitch-live-rs", version = "0.1.1" }
+streaming-core-rs = { path = "crates/streaming-core-rs", version = "0.1.3" }
+cime-rs = { path = "crates/cime-rs", version = "0.1.3" }
+chzzk-rs = { path = "crates/chzzk-rs", version = "0.1.3" }
+soop-rs = { path = "crates/soop-rs", version = "0.1.3" }
+toonation-rs = { path = "crates/toonation-rs", version = "0.1.3" }
+weflab-rs = { path = "crates/weflab-rs", version = "0.1.3" }
+youtube-live-rs = { path = "crates/youtube-live-rs", version = "0.1.3" }
+twitch-live-rs = { path = "crates/twitch-live-rs", version = "0.1.3" }
 
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 futures-util = { version = "0.3", features = ["sink"] }
